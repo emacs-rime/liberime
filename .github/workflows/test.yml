@@ -39,6 +39,23 @@ jobs:
             -f batch-byte-compile \
             liberime.el
 
+  test-download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Emacs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y emacs-nox
+
+      - name: Run download unit tests
+        run: |
+          emacs --batch -Q -L . \
+            -l ert \
+            -l test/liberime-download-test.el \
+            -f ert-run-tests-batch-and-exit
+
   test-c:
     runs-on: ubuntu-latest
     steps:

@@ -26,6 +26,7 @@
 
 ;;; Code:
 (require 'cl-lib)
+(require 'subr-x)
 
 (defcustom liberime-after-start-hook nil
   "List of functions to be called after liberime start."
@@ -56,6 +57,456 @@ More info: https://github.com/rime/home/wiki/SharedData"
   "If set to t, try build when module file not found in the system."
   :group 'liberime
   :type 'boolean)
+
+(defconst liberime--releases-url
+  "https://github.com/emacs-rime/liberime/releases"
+  "Base URL of the liberime GitHub releases.")
+
+(defvar url-request-method)
+(defvar url-show-status)
+(declare-function lm-version "lisp-mnt")
+(declare-function url-retrieve-synchronously "url")
+(declare-function zlib-decompress-region "decompress.c")
+
+(defun liberime--normalize-release-tag (tag)
+  "Trim TAG and prepend \"v\" when it starts with a digit."
+  (let ((trimmed (string-trim tag)))
+    (if (string-match-p "\\`[0-9]" trimmed)
+        (concat "v" trimmed)
+      trimmed)))
+
+(defun liberime--release-tag (&optional noerror)
+  "Return the release tag matching this liberime.el version.
+The tag is derived from the Version header of liberime.el, so an
+installed package downloads the binary cut for the same release.
+When NOERROR is non-nil, return nil instead of signaling an error
+if the version cannot be determined."
+  (require 'lisp-mnt)
+  (let* ((file (or (locate-library "liberime.el")
+                   (when (and load-file-name
+                              (string-equal "liberime.el"
+                                            (file-name-nondirectory load-file-name)))
+                     load-file-name)
+                   (when (and buffer-file-name
+                              (string-equal "liberime.el"
+                                            (file-name-nondirectory buffer-file-name)))
+                     buffer-file-name)))
+         (version (and file (lm-version file))))
+    (if version
+        (liberime--normalize-release-tag version)
+      (unless noerror
+        (user-error "Liberime: cannot determine the package version; use C-u to pick a release tag")))))
+
+(defun liberime--resolve-download-tag (version)
+  "Resolve VERSION argument of `liberime-download-module' to a release tag."
+  (cond
+   ((stringp version)
+    (let ((tag (liberime--normalize-release-tag version)))
+      (when (string-empty-p tag)
+        (user-error "Liberime: release tag cannot be empty"))
+      tag))
+   (version
+    (let* ((default (liberime--release-tag t))
+           (prompt (if default
+                       (format "Release tag (default %s): " default)
+                     "Release tag (e.g. v0.0.12): "))
+           (input (liberime--normalize-release-tag
+                   (read-string prompt nil nil default))))
+      (when (string-empty-p input)
+        (user-error "Liberime: release tag cannot be empty"))
+      input))
+   (t
+    (liberime--release-tag))))
+
+(defun liberime--module-platform ()
+  "Return the CI platform identifier for the current system.
+This is the middle component of release archive names, e.g.
+\"linux-x86_64\".  Return nil when the platform has no pre-built
+archive."
+  (let ((arch (car (split-string system-configuration "-"))))
+    (cl-case system-type
+      (gnu/linux (pcase arch
+                   ((or "x86_64" "amd64") "linux-x86_64")
+                   ((or "aarch64" "arm64") "linux-aarch64")
+                   ((pred (lambda (a) (string-prefix-p "arm" a)))
+                    "linux-armhf")))
+      (darwin (cond
+               ((string-prefix-p "x86_64" arch) "macos-x86_64")
+               ((or (string-prefix-p "aarch64" arch)
+                    (string-prefix-p "arm64" arch))
+                "macos-arm64")))
+      (windows-nt (cond
+                   ((string-prefix-p "x86_64" arch) "windows-ucrt-x86_64")
+                   ((or (string-prefix-p "aarch64" arch)
+                        (string-prefix-p "arm64" arch))
+                    "windows-clang-arm64"))))))
+
+(defun liberime--module-asset-name (tag)
+  "Return the release archive name for the current platform at TAG.
+TAG is a git release tag like \"v0.0.12\".  On Windows the archive
+bundled with librime and its dependencies is used.  Return nil when
+the platform has no pre-built archive."
+  (when-let* ((platform (liberime--module-platform)))
+    (format "liberime-%s-%s%s.%s" tag platform
+            (if (eq system-type 'windows-nt) "-with-deps" "")
+            (if (eq system-type 'windows-nt) "zip" "tar.gz"))))
+
+(defun liberime--module-download-url (asset tag)
+  "Return the download URL for release archive ASSET at TAG."
+  (format "%s/download/%s/%s" liberime--releases-url tag asset))
+
+(defun liberime--download-file (url dest)
+  "Download URL to DEST, returning t on success or signaling an error.
+Writes to a sibling temp file and renames it into place once the
+download completes, so a partial download never replaces an existing
+file."
+  (require 'url-vars)
+  (let* ((url-request-method "GET")
+         (url-show-status nil)
+         (tmp (make-temp-name (concat dest ".tmp.")))
+         (done nil)
+         (reason nil))
+    (unwind-protect
+        (let ((buf (url-retrieve-synchronously url t t 120)))
+          (if (not buf)
+              (setq reason "no response")
+            (unwind-protect
+                (with-current-buffer buf
+                  (set-buffer-multibyte nil)
+                  (goto-char (point-min))
+                  (let ((status (string-trim-right
+                                 (buffer-substring-no-properties
+                                  (point-min) (line-end-position)))))
+                    (if (not (looking-at "HTTP/[0-9.]+ 200\\b"))
+                        (setq reason (if (string-empty-p status)
+                                         "invalid HTTP response"
+                                       status))
+                      (if (not (re-search-forward "\r?\n\r?\n" nil t))
+                          (setq reason "malformed HTTP headers")
+                        (if (>= (point) (point-max))
+                            (setq reason "empty response body")
+                          (let ((coding-system-for-write 'no-conversion))
+                            (write-region (point) (point-max) tmp nil 'silent)
+                            (rename-file tmp dest t)
+                            (setq done t)))))))
+              (when (buffer-live-p buf)
+                (kill-buffer buf)))))
+      (unless done
+        (when (file-exists-p tmp)
+          (ignore-errors (delete-file tmp)))))
+    (unless done
+      (error "Liberime: download failed (%s): %s" (or reason "unknown error") url))
+    t))
+
+(defun liberime--safe-extract-path (relpath dir)
+  "Resolve RELPATH inside DIR, signaling an error if it escapes DIR."
+  (when (or (file-name-absolute-p relpath)
+            (string-match-p "\\`[A-Za-z]:" relpath))
+    (error "Liberime: unsafe archive path %s" relpath))
+  (let* ((root (file-name-as-directory (expand-file-name dir)))
+         (target (expand-file-name relpath root)))
+    (unless (string-prefix-p root target)
+      (error "Liberime: unsafe archive path %s" relpath))
+    target))
+
+(defun liberime--tar-octal (offset len)
+  "Read an octal integer from the current buffer at OFFSET (0-based)."
+  (string-to-number
+   (buffer-substring-no-properties (1+ offset) (+ 1 offset len))
+   8))
+
+(defun liberime--tar-string (pos len)
+  "Read a NUL-terminated string from POS (1-based) of at most LEN bytes."
+  (let ((raw (buffer-substring-no-properties pos (+ pos len))))
+    (if (string-match "\\`\\([^\0]*\\)" raw)
+        (match-string 1 raw)
+      "")))
+
+(defun liberime--untar-buffer (dir)
+  "Extract the tar archive in the current unibyte buffer into DIR.
+Regular members are written under DIR with their single top-level
+directory stripped; other members are skipped.  Pure Elisp."
+  (let ((pos (point-min))
+        (max (point-max)))
+    (while (<= (+ pos 512) max)
+      (let ((name (liberime--tar-string pos 100)))
+        (if (string-empty-p name)
+            (setq pos max)                ; zero block: end of archive
+          (let* ((ustar (string-prefix-p
+                         "ustar"
+                         (buffer-substring-no-properties (+ pos 257) (+ pos 263))))
+                 (prefix (if ustar (liberime--tar-string (+ pos 345) 155) ""))
+                 (full-name (if (string-empty-p prefix)
+                                name
+                              (concat prefix "/" name)))
+                 (size (liberime--tar-octal (+ (1- pos) 124) 12))
+                 (type (char-after (+ pos 156)))
+                 (data-start (+ pos 512))
+                 (data-end (+ data-start size)))
+            (when (> data-end max)
+              (error "Liberime: truncated tar archive at %s" full-name))
+            (when (and (memq type '(?0 ?\C-@))
+                       (string-match "\\`[^/]+/\\(.+\\)\\'" full-name))
+              (let ((file (liberime--safe-extract-path (match-string 1 full-name) dir)))
+                (make-directory (file-name-directory file) t)
+                (let ((coding-system-for-write 'no-conversion))
+                  (write-region data-start data-end file nil 'silent))))
+            (setq pos (+ data-start (* 512 (ceiling size 512))))))))))
+
+(defun liberime--extract-tar-gz (archive dest)
+  "Extract tar.gz ARCHIVE into DEST, stripping the top-level directory."
+  (unless (fboundp 'zlib-decompress-region)
+    (error "Liberime: this Emacs lacks zlib support, cannot extract %s" archive))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally archive)
+    (unless (zlib-decompress-region (point-min) (point-max))
+      (error "Liberime: failed to decompress %s" archive))
+    (liberime--untar-buffer (expand-file-name dest)))
+  t)
+
+(defsubst liberime--zip-u16 (base offset)
+  "Read a little-endian u16 from the current buffer at BASE+OFFSET (0-based)."
+  (+ (char-after (+ 1 base offset))
+     (* 256 (char-after (+ 2 base offset)))))
+
+(defsubst liberime--zip-u32 (base offset)
+  "Read a little-endian u32 from the current buffer at BASE+OFFSET (0-based)."
+  (+ (liberime--zip-u16 base offset)
+     (* 65536 (liberime--zip-u16 base (+ offset 2)))))
+
+(defun liberime--zip-member-data (dir name method lho csize crc-bytes usize-bytes)
+  "Write the zip member NAME to DIR, from local header LHO with CSIZE bytes.
+METHOD is the zip compression method (0 = stored, 8 = deflated).
+CRC-BYTES and USIZE-BYTES are the 4-byte little-endian CRC-32 and
+uncompressed size fields from the central directory entry.  Deflated
+members are wrapped in a gzip header/trailer and inflated with Emacs's
+builtin `zlib-decompress-region', so no external tools are required."
+  (when (or (> (+ lho 30) (1- (point-max)))
+            (not (string-equal
+                  (buffer-substring-no-properties (1+ lho) (+ lho 5))
+                  "PK\3\4")))
+    (error "Liberime: invalid zip local header for %s" name))
+  (let* ((l-name (liberime--zip-u16 lho 26))
+         (l-extra (liberime--zip-u16 lho 28))
+         (data-start (+ lho 30 l-name l-extra))
+         (data-end (+ data-start csize))
+         (file (liberime--safe-extract-path name dir)))
+    (when (> (1+ data-end) (point-max))
+      (error "Liberime: truncated zip archive at %s" name))
+    (make-directory (file-name-directory file) t)
+    (cond
+     ((= method 0)
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region (1+ data-start) (1+ data-end) file nil 'silent)))
+     ((= method 8)
+      (unless (fboundp 'zlib-decompress-region)
+        (error "Liberime: this Emacs lacks zlib support, cannot extract %s" name))
+      (let ((compressed (buffer-substring-no-properties
+                         (1+ data-start) (1+ data-end))))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          ;; Wrap raw DEFLATE stream with a 10-byte gzip header and the
+          ;; zip entry's CRC-32 + ISIZE trailer so `zlib-decompress-region'
+          ;; inflates and checksum-verifies it in pure Elisp.
+          (insert (unibyte-string #x1f #x8b #x08 0 0 0 0 0 0 #xff)
+                  compressed
+                  crc-bytes
+                  usize-bytes)
+          (unless (zlib-decompress-region (point-min) (point-max))
+            (error "Liberime: failed to decompress zip member %s" name))
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region (point-min) (point-max) file nil 'silent)))))
+     (t (error "Liberime: unsupported zip compression method %d" method)))))
+
+(defun liberime--unzip-buffer (archive dir)
+  "Extract the zip archive in the current unibyte buffer into DIR."
+  (let ((case-fold-search nil)
+        (eocd-base nil))
+    (goto-char (point-max))
+    (while (and (not eocd-base)
+                (re-search-backward "PK\5\6" nil t))
+      (let ((base (1- (match-beginning 0))))
+        (when (and (<= (+ base 22) (1- (point-max)))
+                   (= (+ base 22 (liberime--zip-u16 base 20))
+                      (1- (point-max))))
+          (setq eocd-base base))))
+    (unless eocd-base
+      (error "Liberime: not a zip archive: %s" archive))
+    (let ((cd-offset (liberime--zip-u32 eocd-base 16)))
+      (goto-char (1+ cd-offset))
+      (while (looking-at "PK\1\2")
+        (let* ((base (1- (point)))
+               (method (liberime--zip-u16 base 10))
+               (crc-bytes (buffer-substring-no-properties (+ base 17) (+ base 21)))
+               (csize (liberime--zip-u32 base 20))
+               (usize-bytes (buffer-substring-no-properties (+ base 25) (+ base 29)))
+               (name-len (liberime--zip-u16 base 28))
+               (extra-len (liberime--zip-u16 base 30))
+               (comment-len (liberime--zip-u16 base 32))
+               (lho (liberime--zip-u32 base 42))
+               (name (buffer-substring-no-properties
+                      (+ base 47) (+ base 47 name-len))))
+          (unless (string-suffix-p "/" name)
+            (liberime--zip-member-data dir name method lho csize
+                                       crc-bytes usize-bytes))
+          (goto-char (+ (point) 46 name-len extra-len comment-len))))))
+  t)
+
+(defun liberime--extract-zip (archive dest)
+  "Extract zip ARCHIVE into DEST."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally archive)
+    (liberime--unzip-buffer archive (expand-file-name dest)))
+  t)
+
+(defun liberime--extract-archive (archive dest)
+  "Extract release ARCHIVE (tar.gz or zip) into DEST.
+For tar.gz archives the single top-level directory is stripped."
+  (if (string-suffix-p ".zip" archive)
+      (liberime--extract-zip archive dest)
+    (liberime--extract-tar-gz archive dest)))
+
+(defun liberime--copy-file-atomically (src dest &optional mode)
+  "Copy SRC to DEST via a sibling temp file and atomic rename.
+Replacing via rename avoids overwriting an already-loaded shared
+library in place (which can crash Emacs on Unix).  When MODE is
+non-nil, apply it to the file before renaming."
+  (let* ((tmp (make-temp-name (concat dest ".tmp.")))
+         (done nil))
+    (unwind-protect
+        (progn
+          (copy-file src tmp t)
+          (when mode
+            (set-file-modes tmp mode))
+          (rename-file tmp dest t)
+          (setq done t))
+      (unless done
+        (when (file-exists-p tmp)
+          (ignore-errors (delete-file tmp)))))))
+
+(defun liberime--install-extracted (tmpdir package-dir)
+  "Install the module files extracted under TMPDIR into PACKAGE-DIR.
+The layout inside TMPDIR follows the release archives: lib/ holds the
+module (bin/ on Windows), share/ holds auxiliary files.  A bin/
+directory marks the archive as a Windows build.  The module is
+installed as liberime-core`module-file-suffix' directly in
+PACKAGE-DIR, where `liberime-load' finds it via `load-path'.  On
+Windows all bundled DLLs in bin/ are installed next to it, and
+share/rime-data becomes PACKAGE-DIR/rime-data."
+  (let* ((windows (file-directory-p (expand-file-name "bin" tmpdir)))
+         (module-dir (if windows "bin" "lib"))
+         (target-suffix (if windows ".dll" (or module-file-suffix ".so")))
+         (suffixes (if windows
+                       '(".dll")
+                     (delete-dups (delq nil (list module-file-suffix ".dylib" ".so")))))
+         (source (cl-find-if
+                  #'file-exists-p
+                  (mapcar (lambda (suffix)
+                            (expand-file-name
+                             (concat module-dir "/liberime-core" suffix)
+                             tmpdir))
+                          suffixes))))
+    (unless source
+      (error "Liberime: archive does not contain a liberime-core module"))
+    (if (not windows)
+        (liberime--copy-file-atomically
+         source
+         (expand-file-name (concat "liberime-core" target-suffix) package-dir)
+         #o755)
+      (let ((bin-dir (expand-file-name "bin" tmpdir)))
+        (dolist (dll (directory-files bin-dir nil "\\.dll\\'"))
+          (liberime--copy-file-atomically
+           (expand-file-name dll bin-dir)
+           (expand-file-name dll package-dir))))
+      (let ((rime-data (expand-file-name "share/rime-data" tmpdir)))
+        (when (file-directory-p rime-data)
+          (let* ((dest (expand-file-name "rime-data" package-dir))
+                 (tmp-dest (make-temp-name (concat dest ".tmp.")))
+                 (done nil))
+            (unwind-protect
+                (progn
+                  (copy-directory rime-data tmp-dest)
+                  (when (file-directory-p dest)
+                    (delete-directory dest t))
+                  (rename-file tmp-dest dest)
+                  (setq done t))
+              (unless done
+                (when (file-directory-p tmp-dest)
+                  (ignore-errors (delete-directory tmp-dest t)))))))))))
+
+(defun liberime--download-and-install-module (package-dir tag)
+  "Download the pre-built module at TAG and install it into PACKAGE-DIR.
+The archive is downloaded and extracted in a temporary directory; the
+package directory is only modified after the extracted module has been
+verified, so a failed download leaves an existing module untouched.
+Return non-nil on success."
+  (let ((asset (liberime--module-asset-name tag)))
+    (unless asset
+      (user-error "Liberime: no pre-built module for platform %s (%s)"
+                  system-type system-configuration))
+    (let* ((url (liberime--module-download-url asset tag))
+           (tmpdir (make-temp-file "liberime-download" t))
+           (archive (expand-file-name asset tmpdir)))
+      (unwind-protect
+          (progn
+            (message "Liberime: downloading %s ..." url)
+            (liberime--download-file url archive)
+            (message "Liberime: extracting %s ..." asset)
+            (liberime--extract-archive archive tmpdir)
+            (liberime--install-extracted tmpdir package-dir)
+            (message "Liberime: module %s installed in %s" tag package-dir)
+            t)
+        (delete-directory tmpdir t)))))
+
+;;;###autoload
+(defun liberime-download-module (&optional version)
+  "Download a pre-built liberime-core module from GitHub releases.
+The module is installed as liberime-core`module-file-suffix' in the
+liberime package directory, where `liberime-load' finds it via
+`load-path'; no `liberime-module-file' setup is needed.  Note that
+reinstalling or upgrading the liberime package may remove the
+downloaded file; run this command again in that case.
+
+VERSION controls which release tag to download:
+- nil (default): use the tag matching the installed liberime package's
+  Version header, so the binary always matches the elisp.
+- A string: use that release tag (a leading \"v\" is added if omitted).
+- Any other non-nil value (such as a prefix argument `C-u'): prompt
+  interactively for a release tag.
+
+On Windows the archive bundled with librime and the rime schema data
+is used; `liberime-get-shared-data-dir' picks up the installed
+rime-data automatically."
+  (interactive "P")
+  (unless module-file-suffix
+    (user-error "Liberime: this Emacs does not support dynamic modules"))
+  (unless (liberime--module-platform)
+    (user-error "Liberime: no pre-built module for platform %s (%s)"
+                system-type system-configuration))
+  (let ((package-dir (or (liberime-get-library-directory)
+                         (user-error "Liberime: cannot locate the package directory"))))
+    (unless (file-writable-p package-dir)
+      (user-error "Liberime: package directory %s is not writable" package-dir))
+    (let* ((tag (liberime--resolve-download-tag version))
+           (module (expand-file-name
+                    (concat "liberime-core" module-file-suffix) package-dir)))
+      (when (and (file-exists-p module)
+                 (not (yes-or-no-p
+                       (format "Module already exists at %s.  Re-download? " module))))
+        (user-error "Cancelled"))
+      (liberime--download-and-install-module package-dir tag)
+      (when (and liberime-module-file
+                 (not (equal (expand-file-name liberime-module-file)
+                             (expand-file-name module))))
+        (message "Liberime: note that `liberime-module-file' (%s) takes precedence over %s"
+                 liberime-module-file module))
+      (if (featurep 'liberime-core)
+          (message "Liberime: module downloaded.  Restart Emacs to load the new version")
+        (liberime-load)
+        (when (featurep 'liberime-core)
+          (message "Liberime: module downloaded and loaded successfully"))))))
 
 (defcustom liberime-load-on-require t
   "If non-nil, load the module and start rime when this file is loaded.
@@ -128,8 +579,13 @@ if NAMES is nil, \"rime-data\" as fallback."
                          parent-dirs))))
 
 (defun liberime-get-shared-data-dir ()
-  "Return user data directory."
+  "Return shared data directory."
   (or liberime-shared-data-dir
+      ;; Data from a downloaded "with-deps" archive.
+      (when-let* ((libdir (liberime-get-library-directory))
+                  (data-dir (expand-file-name "rime-data" libdir))
+                  ((file-directory-p data-dir)))
+        data-dir)
       ;; Guess
       (cl-case system-type
         (gnu/linux
@@ -316,7 +772,9 @@ if NAMES is nil, \"rime-data\" as fallback."
       (let ((buf (get-buffer-create "*liberime load*")))
         (with-current-buffer buf
           (erase-buffer)
-          (insert "Liberime: Fail to load liberime-core module, try to run command: (liberime-build)")
+          (insert "Liberime: Fail to load liberime-core module, try to run command:\n")
+          (insert "  M-x liberime-download-module  - download a pre-built module\n")
+          (insert "  M-x liberime-build            - build from source")
           (goto-char (point-min)))
         (pop-to-buffer buf)))))
 
