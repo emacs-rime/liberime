@@ -590,7 +590,6 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
           (let ((noninteractive nil)
                 (liberime-auto-build nil)
                 (liberime-module-auto-install 'ask)
-                (liberime--install-prompt-declined nil)
                 (system-type 'gnu/linux)
                 (system-configuration "x86_64-pc-linux-gnu")
                 (module-file-suffix ".so"))
@@ -620,7 +619,7 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
       (delete-directory dir t))))
 
 (ert-deftest liberime-download-test-auto-install-ask-build ()
-  "Choosing ?b in the install prompt triggers `liberime-build'."
+  "Choosing ?b in the install prompt triggers `liberime-build' and aborts caller."
   (let ((dir (make-temp-file "liberime-dl-ask-b" t))
         (built nil))
     (unwind-protect
@@ -629,7 +628,6 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
           (let ((noninteractive nil)
                 (liberime-auto-build nil)
                 (liberime-module-auto-install 'ask)
-                (liberime--install-prompt-declined nil)
                 (system-type 'gnu/linux)
                 (system-configuration "x86_64-pc-linux-gnu")
                 (module-file-suffix ".so"))
@@ -643,12 +641,12 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
                        (lambda () (setq built t)))
                       ((symbol-function 'read-char-choice)
                        (lambda (_prompt _chars) ?b)))
-              (liberime-load)
+              (should-error (liberime-load) :type 'user-error)
               (should built))))
       (delete-directory dir t))))
 
-(ert-deftest liberime-download-test-auto-install-ask-skip-remembers ()
-  "Choosing ?s suppresses re-prompting until `liberime-load' is called interactively."
+(ert-deftest liberime-download-test-auto-install-ask-skip ()
+  "Choosing ?s signals `user-error' cleanly and prompts again on the next call."
   (let ((dir (make-temp-file "liberime-dl-ask-s" t))
         (prompts 0)
         (help-shown nil))
@@ -658,7 +656,6 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
           (let ((noninteractive nil)
                 (liberime-auto-build nil)
                 (liberime-module-auto-install 'ask)
-                (liberime--install-prompt-declined nil)
                 (system-type 'gnu/linux)
                 (system-configuration "x86_64-pc-linux-gnu")
                 (module-file-suffix ".so"))
@@ -674,15 +671,11 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
                        (lambda (_prompt _chars)
                          (setq prompts (1+ prompts))
                          ?s)))
-              (liberime-load)
+              (should-error (liberime-load) :type 'user-error)
               (should (= prompts 1))
-              (should liberime--install-prompt-declined)
               (should-not help-shown)
-              ;; Second non-interactive call does not nag again.
-              (liberime-load)
-              (should (= prompts 1))
-              ;; Explicit interactive M-x liberime-load re-prompts.
-              (call-interactively #'liberime-load)
+              ;; Subsequent attempts prompt again.
+              (should-error (liberime-load) :type 'user-error)
               (should (= prompts 2)))))
       (delete-directory dir t))))
 
@@ -696,7 +689,6 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
           (let ((noninteractive nil)
                 (liberime-auto-build nil)
                 (liberime-module-auto-install 'ask)
-                (liberime--install-prompt-declined nil)
                 (system-type 'berkeley-unix)
                 (system-configuration "x86_64-unknown-freebsd13.0")
                 (module-file-suffix ".so"))
@@ -710,7 +702,7 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
                        (lambda (_prompt chars)
                          (setq choices-seen chars)
                          ?s)))
-              (liberime-load)
+              (should-error (liberime-load) :type 'user-error)
               (should (equal choices-seen '(?b ?s))))))
       (delete-directory dir t))))
 

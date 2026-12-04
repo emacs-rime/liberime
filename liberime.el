@@ -79,9 +79,6 @@ triggers `liberime-build' immediately."
                  (const :tag "Build from source" build)
                  (const :tag "Do nothing (show help buffer)" nil)))
 
-(defvar liberime--install-prompt-declined nil
-  "Non-nil when the user chose to skip the module install prompt this session.")
-
 (defconst liberime--releases-url
   "https://github.com/emacs-rime/liberime/releases"
   "Base URL of the liberime GitHub releases.")
@@ -835,54 +832,60 @@ nor building is available (no prompt is shown in that case)."
           (_ 'skip))))))
 
 (defun liberime--install-missing-module ()
-  "Handle a missing `liberime-core' module per `liberime-module-auto-install'."
+  "Handle a missing `liberime-core' module per `liberime-module-auto-install'.
+Signals `user-error' if `liberime-core' is still not loaded afterwards
+so callers (such as input-method activation) abort cleanly instead of
+leaving a broken state active."
   (let* ((package-dir (liberime-get-library-directory))
          (action (cond
                   (noninteractive nil)
                   ((eq liberime-module-auto-install 'ask)
-                   (unless liberime--install-prompt-declined
-                     (liberime--ask-install-action package-dir)))
+                   (liberime--ask-install-action package-dir))
                   (t liberime-module-auto-install))))
     (pcase action
       ('download
        (let ((tag (liberime--release-tag t)))
          (if (not (and module-file-suffix package-dir (file-writable-p package-dir)
                        tag (liberime--module-platform)))
-             (liberime--show-load-help)
+             (progn
+               (liberime--show-load-help)
+               (user-error "Liberime: module not loaded; run M-x liberime-download-module or M-x liberime-build"))
            (condition-case err
                (progn
                  (liberime--download-and-install-module package-dir tag)
                  (if (liberime--try-require-core)
                      (liberime--start)
-                   (liberime--show-load-help)))
+                   (liberime--show-load-help)
+                   (user-error "Liberime: module downloaded but could not be loaded")))
              (error
               (user-error "Liberime: download failed (%s).  Try M-x liberime-build to build from source"
                           (error-message-string err)))))))
       ('build
-       (liberime-build))
+       (liberime-build)
+       (user-error "Liberime: building liberime-core module; try again once finished"))
       ('skip
-       (setq liberime--install-prompt-declined t)
-       (message "Liberime: skipped module install; run M-x liberime-download-module or M-x liberime-build later"))
+       (user-error "Liberime: skipped module install; run M-x liberime-download-module or M-x liberime-build later"))
       (_
-       (unless (and (eq liberime-module-auto-install 'ask)
-                    liberime--install-prompt-declined)
-         (liberime--show-load-help))))))
+       (liberime--show-load-help)
+       (user-error "Liberime: module not loaded; run M-x liberime-download-module or M-x liberime-build")))))
 
 ;;;###autoload
 (defun liberime-load (&optional no-prompt)
   "Load liberime-core module and start rime.
 When the module is missing and NO-PROMPT is nil, consult
 `liberime-module-auto-install' to download, build, or prompt the
-user interactively.  At `require' time NO-PROMPT is non-nil so
-loading or byte-compiling never prompts or downloads."
+user interactively, signaling `user-error' if the module is still
+unavailable so callers abort cleanly.  At `require' time NO-PROMPT
+is non-nil so loading or byte-compiling never prompts, downloads,
+or signals."
   (interactive)
-  (when (called-interactively-p 'any)
-    (setq liberime--install-prompt-declined nil))
   (if (liberime--try-require-core)
       (liberime--start)
     (cond
      (liberime-auto-build
-      (liberime-build))
+      (liberime-build)
+      (unless no-prompt
+        (user-error "Liberime: building liberime-core module; try again once finished")))
      (no-prompt
       (if (null liberime-module-auto-install)
           (liberime--show-load-help)
