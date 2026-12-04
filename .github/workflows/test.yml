@@ -66,9 +66,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y emacs-nox librime-dev librime-data
 
-      - name: Run download unit tests
-        run: make test-download
-
       - name: Build C module
         run: make clean && make
 
@@ -77,4 +74,5 @@ jobs:
           emacs --batch -Q -L . -L test \
             -l ert \
             -l test/liberime-test.el \
+            -l test/liberime-download-test.el \
             -f liberime-test-run

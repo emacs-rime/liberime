@@ -86,6 +86,7 @@ test-integration: $(TARGET)
 	emacs --batch -Q -L . -L test \
 	  -l ert \
 	  -l test/liberime-test.el \
+	  -l test/liberime-download-test.el \
 	  -f liberime-test-run
 
 # Run C unit tests (standalone, no Emacs needed)
@@ -97,17 +98,9 @@ test/test_liberime: test/test_liberime.c
 	# $(CC) -o test/test_liberime test/test_liberime.c -Isrc -DHAVE_RIME_API -fPIC -O2 -Wall -lrime
 	$(CC) -O2 -Wall -o $@ $<
 
-# Run module download unit tests (no compiled C module needed)
-.PHONY: test-download
-test-download:
-	emacs --batch -Q -L . \
-	  -l ert \
-	  -l test/liberime-download-test.el \
-	  -f ert-run-tests-batch-and-exit
-
 # Run all tests
 .PHONY: test
-test: test-c test-download test-integration
+test: test-c test-integration
 
 liberime-build:
 	make -f Makefile-liberime-build
