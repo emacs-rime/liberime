@@ -38,7 +38,13 @@ release中提供了带依赖的打包文件，请参考后续「预编译」一�
 
 如Homebrew:  ~brew install librime~ 
 ** 预编译（推荐）
-可以运行 ~M-x liberime-download-module~ 自动下载并安装预编译好的二进制文件。
+首次调用 ~liberime-load~（如首次启用 ~rimel~ 输入法或手动运行 ~M-x liberime-load~）
+时，如果尚未安装 ~liberime-core~ 模块，liberime 会默认交互提示选择下载预编译模块、
+本地从源码编译或跳过（不会在 ~require~ 或字节编译期间弹出提示）。可通过
+~liberime-module-auto-install~ 自定义该行为：~ask~（默认，交互提示）、~download~
+（自动下载）、~build~（自动编译）或 ~nil~（仅显示帮助缓冲区）。
+
+也可以随时运行 ~M-x liberime-download-module~ 手动触发下载并安装预编译好的二进制文件。
 模块以 ~liberime-core.so~（Windows 为 ~liberime-core.dll~）的形式直接安装到
 liberime 的包目录中，~liberime-load~ 通过 ~load-path~ 即可找到，无需手动设置
 ~liberime-module-file~。下载的 release 版本默认为已安装 liberime 包的版本

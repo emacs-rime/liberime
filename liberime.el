@@ -54,9 +54,33 @@ More info: https://github.com/rime/home/wiki/SharedData"
   :type 'file)
 
 (defcustom liberime-auto-build nil
-  "If set to t, try build when module file not found in the system."
+  "If set to t, try build when module file not found in the system.
+Consider setting `liberime-module-auto-install' instead."
   :group 'liberime
   :type 'boolean)
+
+(defcustom liberime-module-auto-install 'ask
+  "What to do when the `liberime-core' module is missing on first use.
+This is consulted when `liberime-load' is called after startup (such
+as when activating an input method like `rimel' or running
+`\\[liberime-load]'), never during `(require \\='liberime)' or
+byte-compilation.
+
+- `ask'      - prompt with a choice to download, build, or skip (default).
+- `download' - automatically download a pre-built binary from GitHub releases.
+- `build'    - automatically build from source via `liberime-build'.
+- nil        - do nothing beyond showing the `*liberime load*' help buffer.
+
+For backwards compatibility, a non-nil `liberime-auto-build' still
+triggers `liberime-build' immediately."
+  :group 'liberime
+  :type '(choice (const :tag "Ask interactively" ask)
+                 (const :tag "Download pre-built binary" download)
+                 (const :tag "Build from source" build)
+                 (const :tag "Do nothing (show help buffer)" nil)))
+
+(defvar liberime--install-prompt-declined nil
+  "Non-nil when the user chose to skip the module install prompt this session.")
 
 (defconst liberime--releases-url
   "https://github.com/emacs-rime/liberime/releases"
@@ -751,10 +775,9 @@ if NAMES is nil, \"rime-data\" as fallback."
         (liberime-try-select-schema liberime-current-schema))
       (run-hooks 'liberime-after-start-hook))))
 
-;;;###autoload
-(defun liberime-load ()
-  "Load liberime-core module."
-  (interactive)
+(defun liberime--try-require-core ()
+  "Try to load `liberime-core' from `liberime-module-file' or package dir.
+Return non-nil if `liberime-core' is now loaded."
   (when (and liberime-module-file
              (file-exists-p liberime-module-file)
              (not (featurep 'liberime-core)))
@@ -765,21 +788,111 @@ if NAMES is nil, \"rime-data\" as fallback."
                 (concat libdir "src")
                 (concat libdir "build"))))
     (require 'liberime-core nil t))
-  (if (featurep 'liberime-core)
+  (featurep 'liberime-core))
+
+(defun liberime--show-load-help ()
+  "Display the `*liberime load*' help buffer."
+  (let ((buf (get-buffer-create "*liberime load*")))
+    (with-current-buffer buf
+      (erase-buffer)
+      (insert "Liberime: Fail to load liberime-core module, try to run command:\n")
+      (insert "  M-x liberime-download-module  - download a pre-built module\n")
+      (insert "  M-x liberime-build            - build from source")
+      (goto-char (point-min)))
+    (pop-to-buffer buf)))
+
+(defun liberime--ask-install-action (package-dir)
+  "Prompt the user to install the missing module into PACKAGE-DIR.
+Return `download', `build', `skip', or nil when neither downloading
+nor building is available (no prompt is shown in that case)."
+  (let* ((tag (liberime--release-tag t))
+         (asset (and module-file-suffix tag (liberime--module-asset-name tag)))
+         (url (and asset (liberime--module-download-url asset tag)))
+         (writable (and package-dir (file-writable-p package-dir)))
+         (can-download (and writable url))
+         (can-build (and writable
+                         module-file-suffix
+                         (file-directory-p (expand-file-name "src" package-dir))))
+         (choices nil)
+         (lines nil))
+    (when can-download
+      (push ?d choices)
+      (push (format "  [d] Download pre-built binary from:\n      %s" url) lines))
+    (when can-build
+      (push ?b choices)
+      (push "  [b] Build from source (requires gcc, make, librime)" lines))
+    (when choices
+      (push ?s choices)
+      (push "  [s] Skip — install manually later" lines)
+      (let ((choice (read-char-choice
+                     (concat "Liberime native module not found.\n\n"
+                             (mapconcat #'identity (nreverse lines) "\n")
+                             "\n\nChoice: ")
+                     (nreverse choices))))
+        (pcase choice
+          (?d 'download)
+          (?b 'build)
+          (_ 'skip))))))
+
+(defun liberime--install-missing-module ()
+  "Handle a missing `liberime-core' module per `liberime-module-auto-install'."
+  (let* ((package-dir (liberime-get-library-directory))
+         (action (cond
+                  (noninteractive nil)
+                  ((eq liberime-module-auto-install 'ask)
+                   (unless liberime--install-prompt-declined
+                     (liberime--ask-install-action package-dir)))
+                  (t liberime-module-auto-install))))
+    (pcase action
+      ('download
+       (let ((tag (liberime--release-tag t)))
+         (if (not (and module-file-suffix package-dir (file-writable-p package-dir)
+                       tag (liberime--module-platform)))
+             (liberime--show-load-help)
+           (condition-case err
+               (progn
+                 (liberime--download-and-install-module package-dir tag)
+                 (if (liberime--try-require-core)
+                     (liberime--start)
+                   (liberime--show-load-help)))
+             (error
+              (user-error "Liberime: download failed (%s).  Try M-x liberime-build to build from source"
+                          (error-message-string err)))))))
+      ('build
+       (liberime-build))
+      ('skip
+       (setq liberime--install-prompt-declined t)
+       (message "Liberime: skipped module install; run M-x liberime-download-module or M-x liberime-build later"))
+      (_
+       (unless (and (eq liberime-module-auto-install 'ask)
+                    liberime--install-prompt-declined)
+         (liberime--show-load-help))))))
+
+;;;###autoload
+(defun liberime-load (&optional no-prompt)
+  "Load liberime-core module and start rime.
+When the module is missing and NO-PROMPT is nil, consult
+`liberime-module-auto-install' to download, build, or prompt the
+user interactively.  At `require' time NO-PROMPT is non-nil so
+loading or byte-compiling never prompts or downloads."
+  (interactive)
+  (when (called-interactively-p 'any)
+    (setq liberime--install-prompt-declined nil))
+  (if (liberime--try-require-core)
       (liberime--start)
-    (if liberime-auto-build
-        (liberime-build)
-      (let ((buf (get-buffer-create "*liberime load*")))
-        (with-current-buffer buf
-          (erase-buffer)
-          (insert "Liberime: Fail to load liberime-core module, try to run command:\n")
-          (insert "  M-x liberime-download-module  - download a pre-built module\n")
-          (insert "  M-x liberime-build            - build from source")
-          (goto-char (point-min)))
-        (pop-to-buffer buf)))))
+    (cond
+     (liberime-auto-build
+      (liberime-build))
+     (no-prompt
+      (if (null liberime-module-auto-install)
+          (liberime--show-load-help)
+        (when liberime-verbose
+          (message "Liberime: module not found; run M-x liberime-download-module or M-x liberime-build"))))
+     (t
+      (liberime--install-missing-module)))))
 
 (when liberime-load-on-require
-  (liberime-load))
+  (liberime-load t))
 
 (defun liberime-get-preedit ()
   "Get rime preedit."
