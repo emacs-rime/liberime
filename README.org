@@ -221,8 +221,10 @@ Rime 同步功能的其它信息可以参考：[[https://github.com/rime/home/wi
 ~states~ 配置；未配置 ~states~ 时回退为 ~off~/~on~），选择后切换并回显
 变化。由于候选列表直接来自 schema，schema 未定义的开关（如 luna_pinyin
 下不存在 ~extended_charset~ 开关）不会出现，无需手工维护选项名单；
-radio group 类型的开关则循环切换到下一个选项（与 librime 自身行为一
-致，选中项置开、其余置关）。
+radio group 类型的开关则展开为组内每个选项一个候选（~选项 文案~，当前
+选中项尾随 ~*~ 标记），选中任意选项即激活该选项并关闭组内其余选项，
+无需像 librime 自身那样循环切换，可从任一选项直接跳到另一选项
+（emacs-rime/rimel#38）。
 
 ** 多 session 与 SESSION 参数
 

@@ -486,14 +486,20 @@ you only need to do this once."
 
 ;;;###autoload
 (defun liberime-option-menu ()
-  "Select and toggle a rime switch interactively.
+  "Select a rime switch or radio-group option interactively.
 Switches are enumerated from the active schema's config via
 `liberime-get-switches', so only switches the schema actually
-defines are offered, with the schema's own state labels.  Each
-candidate is shown as \"OPTION CURRENT -> TARGET\".  For toggle
-switches selecting flips the option; for radio-group switches
-selecting activates the next option and deactivates the others
-(mirroring librime's own cycle behavior)."
+defines are offered, with the schema's own state labels.
+
+Plain toggle switches are shown as \"OPTION CURRENT -> TARGET\":
+selecting one flips it.
+
+Radio-group switches (those with an `options' list) are expanded
+to one candidate per option, shown as \"OPTION LABEL\", with the
+currently active option marked by a trailing \"*\".  Selecting a
+candidate activates that option and deactivates the others, so
+any option of the group is directly reachable instead of only
+cycling to the next one (emacs-rime/rimel#38)."
   (interactive)
   (unless (fboundp 'liberime-get-switches)
     (user-error "Liberime: switch API not available (needs liberime > 0.0.11)"))
@@ -501,19 +507,19 @@ selecting activates the next option and deactivates the others
     (dolist (sw (liberime-get-switches))
       (pcase-let ((`(,name ,states ,_reset ,options) sw))
         (if options
-            ;; Radio group: offer cycling to the next option.
-            (let* ((len (length options))
-                   (cur-idx (or (cl-position-if #'liberime-get-option options)
-                                0))
-                   (nxt-idx (% (1+ cur-idx) len))
-                   (label (lambda (i)
-                            (or (nth i states) (nth i options)))))
-              (push (cons (format "%s %s -> %s"
-                                  (nth cur-idx options)
-                                  (funcall label cur-idx)
-                                  (funcall label nxt-idx))
-                          (list :radio options (nth nxt-idx options)))
-                    entries))
+            ;; Radio group: expand to one candidate per option so that
+            ;; any option can be selected directly.
+            (let ((label (lambda (i)
+                           (or (nth i states) (nth i options)))))
+              (cl-loop for opt in options
+                       for i from 0
+                       do (push (cons (format "%s %s%s"
+                                              opt
+                                              (funcall label i)
+                                              (if (liberime-get-option opt)
+                                                  " *" ""))
+                                      (list :radio options opt))
+                                entries)))
           ;; Plain toggle switch.
           (let* ((state (liberime-get-option name))
                  (off-label (or (nth 0 states) "off"))
