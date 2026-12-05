@@ -681,6 +681,7 @@ and the two states differ."
   (liberime-test--save-option "simplification")
   (unwind-protect
       (progn
+        (liberime-test--save-option "simplification")
         (liberime-set-option "simplification" nil)
         (let ((echoed nil))
           (cl-letf (((symbol-function 'completing-read)
@@ -694,6 +695,101 @@ and the two states differ."
           (should (eq (liberime-get-option "simplification") t))
           (should (string-prefix-p "simplification " echoed))))
     (liberime-test--restore-options)))
+
+(defvar liberime-test--radio-schema "bopomofo"
+  "Schema used to exercise radio-group (options) switches.
+Its stock config defines the mutually exclusive group
+zh_hant/zh_hans/zh_hant_tw.  Skipped when absent from the shared
+data.")
+
+(defun liberime-test--radio-switches ()
+  "Return radio-group (options) switches of `liberime-test--radio-schema'."
+  (cl-loop for sw in (liberime-get-switches liberime-test--radio-schema)
+           when (nth 3 sw)
+           collect sw))
+
+(defun liberime-test--radio-candidates (candidates options)
+  "Filter CANDIDATES down to those of radio-group OPTIONS.
+Each radio candidate string starts with \"OPTION \"."
+  (cl-remove-if-not
+   (lambda (c)
+     (cl-some (lambda (o) (string-prefix-p (concat o " ") (car c)))
+              options))
+   candidates))
+
+(ert-deftest liberime-test-option-menu-radio-all-options-offered ()
+  "A radio group offers every option as its own candidate, so any
+option can be reached directly (emacs-rime/rimel#38), and the
+currently active option is marked with a trailing asterisk."
+  (liberime-test--skip-unless-rime)
+  (unless (member liberime-test--radio-schema
+                  (mapcar #'car (liberime-get-schema-list)))
+    (ert-skip "radio-group schema not available"))
+  (let ((prev (alist-get 'schema_id (liberime-get-status))))
+    (unwind-protect
+        (progn
+          (should (liberime-select-schema liberime-test--radio-schema))
+          (let* ((sw (car (liberime-test--radio-switches)))
+                 (options (nth 3 sw))
+                 (candidates
+                  (catch 'coll
+                    (cl-letf (((symbol-function 'completing-read)
+                               (lambda (_p collection &rest _)
+                                 (throw 'coll collection))))
+                      (liberime-option-menu)
+                      nil)))
+                 (radio-cands
+                  (liberime-test--radio-candidates candidates options)))
+            (should radio-cands)
+            ;; One candidate per option of the group.
+            (should (= (length radio-cands) (length options)))
+            (dolist (opt options)
+              (should (= (cl-count-if
+                          (lambda (c)
+                            (string-prefix-p (concat opt " ") (car c)))
+                          radio-cands)
+                         1))
+              ;; Marked active iff the option is currently on.
+              (let ((cand (cl-find
+                           (concat opt " ") radio-cands
+                           :key #'car :test #'string-prefix-p)))
+                (should
+                 (eq (and (string-match-p " \\*$" (car cand)) t)
+                     (and (liberime-get-option opt) t))))))
+          (when prev
+            (ignore-errors (liberime-select-schema prev)))))))
+
+(ert-deftest liberime-test-option-menu-radio-selects-any-option ()
+  "Selecting the last option of a radio group activates it and
+deactivates the others (direct jump, not cycling)."
+  (liberime-test--skip-unless-rime)
+  (unless (member liberime-test--radio-schema
+                  (mapcar #'car (liberime-get-schema-list)))
+    (ert-skip "radio-group schema not available"))
+  (let* ((options (nth 3 (car (liberime-test--radio-switches))))
+         (last-opt (car (last options)))
+         (echoed nil)
+         (prev (alist-get 'schema_id (liberime-get-status))))
+    (unwind-protect
+        (progn
+          (should (liberime-select-schema liberime-test--radio-schema))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_p collection &rest _)
+                       (car (cl-find (concat last-opt " ") collection
+                                     :key #'car :test #'string-prefix-p))))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (setq echoed (apply #'format fmt args)))))
+            (liberime-option-menu))
+          (dolist (opt options)
+            (should (eq (liberime-get-option opt)
+                        (and (string= opt last-opt) t))))
+          (should (string-prefix-p last-opt echoed)))
+      ;; Restore schema and deactivate every radio option.
+      (when prev
+        (ignore-errors (liberime-select-schema prev)))
+      (dolist (opt options)
+        (ignore-errors (liberime-set-option opt nil))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Run tests
