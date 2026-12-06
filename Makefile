@@ -86,6 +86,7 @@ test-integration: $(TARGET)
 	emacs --batch -Q -L . -L test \
 	  -l ert \
 	  -l test/liberime-test.el \
+	  -l test/liberime-download-test.el \
 	  -f liberime-test-run
 
 # Run C unit tests (standalone, no Emacs needed)
