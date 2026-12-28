@@ -735,6 +735,80 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
             (should started)))
       (delete-directory dir t))))
 
+(ert-deftest liberime-download-test-auto-install-download-load-failure ()
+  "A downloaded module that still fails to load reports only the load failure."
+  (let ((dir (make-temp-file "liberime-dl-load-fail" t)))
+    (unwind-protect
+        (let ((noninteractive nil)
+              (liberime-auto-build nil)
+              (liberime-module-auto-install 'download)
+              (system-type 'gnu/linux)
+              (system-configuration "x86_64-pc-linux-gnu")
+              (module-file-suffix ".so"))
+          (cl-letf (((symbol-function 'liberime-get-library-directory)
+                     (lambda () (file-name-as-directory dir)))
+                    ((symbol-function 'liberime--release-tag)
+                     (lambda (&optional _noerror) "v0.0.12"))
+                    ((symbol-function 'liberime--try-require-core)
+                     (lambda () nil))
+                    ((symbol-function 'liberime--download-and-install-module)
+                     (lambda (_pkg _tag) t))
+                    ((symbol-function 'liberime--show-load-help)
+                     (lambda () nil)))
+            (let ((err (should-error (liberime-load) :type 'user-error)))
+              (should (equal (error-message-string err)
+                             "Liberime: module downloaded but could not be loaded")))))
+      (delete-directory dir t))))
+
+(ert-deftest liberime-download-test-auto-install-download-preserves-user-error ()
+  "A `user-error' raised by the download helper is re-signaled unwrapped."
+  (let ((dir (make-temp-file "liberime-dl-user-error" t)))
+    (unwind-protect
+        (let ((noninteractive nil)
+              (liberime-auto-build nil)
+              (liberime-module-auto-install 'download)
+              (system-type 'gnu/linux)
+              (system-configuration "x86_64-pc-linux-gnu")
+              (module-file-suffix ".so"))
+          (cl-letf (((symbol-function 'liberime-get-library-directory)
+                     (lambda () (file-name-as-directory dir)))
+                    ((symbol-function 'liberime--release-tag)
+                     (lambda (&optional _noerror) "v0.0.12"))
+                    ((symbol-function 'liberime--try-require-core)
+                     (lambda () nil))
+                    ((symbol-function 'liberime--download-and-install-module)
+                     (lambda (_pkg _tag)
+                       (user-error "Liberime: no pre-built module for platform %s"
+                                   "berkeley-unix"))))
+            (let ((err (should-error (liberime-load) :type 'user-error)))
+              (should (equal (error-message-string err)
+                             "Liberime: no pre-built module for platform berkeley-unix")))))
+      (delete-directory dir t))))
+
+(ert-deftest liberime-download-test-auto-install-download-wraps-other-errors ()
+  "A non-`user-error' download failure is wrapped with build advice."
+  (let ((dir (make-temp-file "liberime-dl-error" t)))
+    (unwind-protect
+        (let ((noninteractive nil)
+              (liberime-auto-build nil)
+              (liberime-module-auto-install 'download)
+              (system-type 'gnu/linux)
+              (system-configuration "x86_64-pc-linux-gnu")
+              (module-file-suffix ".so"))
+          (cl-letf (((symbol-function 'liberime-get-library-directory)
+                     (lambda () (file-name-as-directory dir)))
+                    ((symbol-function 'liberime--release-tag)
+                     (lambda (&optional _noerror) "v0.0.12"))
+                    ((symbol-function 'liberime--try-require-core)
+                     (lambda () nil))
+                    ((symbol-function 'liberime--download-and-install-module)
+                     (lambda (_pkg _tag) (error "connection reset"))))
+            (let ((err (should-error (liberime-load) :type 'user-error)))
+              (should (equal (error-message-string err)
+                             (concat "Liberime: download failed (connection reset).  "
+                                     "Try M-x liberime-build to build from source"))))))
+      (delete-directory dir t))))
+
 (ert-deftest liberime-download-test-auto-install-no-prompt-at-require ()
   "Calling `liberime-load' with NO-PROMPT never prompts or downloads."
   (let ((noninteractive nil)
@@ -761,6 +835,20 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
                (lambda () (setq built t))))
       (liberime-load t)
       (should built))))
+
+;; Module-independent source checks live here so they also run without librime.
+(ert-deftest liberime-download-test-package-requires-declares-when-let ()
+  "`Package-Requires' declares 26.1, the version that provides `when-let*'."
+  (let* ((lib (locate-library "liberime"))
+         (el (if (and lib (string-suffix-p ".el" lib))
+                 lib
+               (expand-file-name "liberime.el" (file-name-directory lib)))))
+    (with-temp-buffer
+      (insert-file-contents el)
+      (let ((req (lm-header "package-requires")))
+        (should req)
+        (should (string-match "emacs[ \t]+\"\\([0-9.]+\\)\"" req))
+        (should (version<= "26.1" (match-string 1 req)))))))
 
 (provide 'liberime-download-test)
 ;;; liberime-download-test.el ends here

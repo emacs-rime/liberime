@@ -3,7 +3,7 @@
 ;; Author: A.I.
 ;; URL: https://github.com/merrickluo/liberime
 ;; Version: 0.0.12
-;; Package-Requires: ((emacs "25.1"))
+;; Package-Requires: ((emacs "26.1"))
 ;; Keywords: convenience, Chinese, input-method, rime
 
 ;; This program is free software; you can redistribute it and/or modify
@@ -415,7 +415,9 @@ directory marks the archive as a Windows build.  The module is
 installed as liberime-core`module-file-suffix' directly in
 PACKAGE-DIR, where `liberime-load' finds it via `load-path'.  On
 Windows all bundled DLLs in bin/ are installed next to it, and
-share/rime-data becomes PACKAGE-DIR/rime-data."
+share/rime-data becomes PACKAGE-DIR/rime-data.  Windows installs are
+additive: DLLs from a previous release or toolchain that are absent
+from the new archive (for example ucrt -> clang) stay in PACKAGE-DIR."
   (let* ((windows (file-directory-p (expand-file-name "bin" tmpdir)))
          (module-dir (if windows "bin" "lib"))
          (target-suffix (if windows ".dll" (or module-file-suffix ".so")))
@@ -499,7 +501,10 @@ VERSION controls which release tag to download:
 
 On Windows the archive bundled with librime and the rime schema data
 is used; `liberime-get-shared-data-dir' picks up the installed
-rime-data automatically."
+rime-data automatically.  Installation is additive: DLLs left over
+from a previous release or toolchain (for example ucrt -> clang) stay
+in the package directory and are not removed.  They are unused and
+harmless, but can be deleted manually."
   (interactive "P")
   (unless module-file-suffix
     (user-error "Liberime: this Emacs does not support dynamic modules"))
@@ -857,6 +862,8 @@ leaving a broken state active."
                      (liberime--start)
                    (liberime--show-load-help)
                    (user-error "Liberime: module downloaded but could not be loaded")))
+             (user-error
+              (signal (car err) (cdr err)))
              (error
               (user-error "Liberime: download failed (%s).  Try M-x liberime-build to build from source"
                           (error-message-string err)))))))
