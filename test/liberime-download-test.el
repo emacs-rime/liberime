@@ -91,6 +91,20 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
                                  json-spec))))
   file)
 
+(defun liberime-download-test--patch-zip-central-field (archive offset bytes)
+  "Overwrite the central directory field at OFFSET with unibyte BYTES."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally archive)
+    (goto-char (point-min))
+    (let ((case-fold-search nil))
+      (should (search-forward "PK\1\2")))
+    (goto-char (+ (match-beginning 0) offset))
+    (delete-region (point) (+ (point) (length bytes)))
+    (insert bytes)
+    (let ((coding-system-for-write 'no-conversion))
+      (write-region (point-min) (point-max) archive nil 'silent))))
+
 (ert-deftest liberime-download-test-platform-linux ()
   "Linux platform identifiers map architectures onto CI archive names."
   (let ((system-type 'gnu/linux))
@@ -384,6 +398,63 @@ current default."
                          "schema")))
       (delete-directory dir t))))
 
+(ert-deftest liberime-download-test-extract-zip-stored-valid-binary ()
+  "Valid stored zip members with binary data extract with CRC verified."
+  (let* ((dir (make-temp-file "liberime-dl-zip-store-bin" t))
+         (archive (expand-file-name "release.zip" dir))
+         (dest (expand-file-name "out" dir))
+         (binary (apply #'unibyte-string (number-sequence 0 255))))
+    (unwind-protect
+        (progn
+          (liberime-download-test--make-zip
+           archive
+           (list (cons "bin/liberime-core.dll" binary)
+                 (cons "share/rime-data/default.yaml" "schema"))
+           nil)
+          (make-directory dest)
+          (liberime--extract-archive archive dest)
+          (should (equal (liberime-download-test--read-bytes
+                          (expand-file-name "bin/liberime-core.dll" dest))
+                         binary))
+          (should (equal (liberime-download-test--read-bytes
+                          (expand-file-name "share/rime-data/default.yaml" dest))
+                         "schema")))
+      (delete-directory dir t))))
+
+(ert-deftest liberime-download-test-extract-zip-stored-corrupt-crc ()
+  "Stored zip members with a corrupt central-directory CRC are rejected."
+  (let* ((dir (make-temp-file "liberime-dl-zip-store-crc" t))
+         (archive (expand-file-name "bad.zip" dir))
+         (dest (expand-file-name "out" dir)))
+    (unwind-protect
+        (progn
+          (liberime-download-test--make-zip
+           archive
+           '(("share/rime-data/default.yaml" . "stored payload"))
+           nil)
+          (liberime-download-test--patch-zip-central-field
+           archive 16 (unibyte-string 0 0 0 0))
+          (make-directory dest)
+          (should-error (liberime--extract-archive archive dest) :type 'error))
+      (delete-directory dir t))))
+
+(ert-deftest liberime-download-test-extract-zip-stored-size-mismatch ()
+  "Stored zip members whose declared usize differs from csize are rejected."
+  (let* ((dir (make-temp-file "liberime-dl-zip-store-size" t))
+         (archive (expand-file-name "bad.zip" dir))
+         (dest (expand-file-name "out" dir)))
+    (unwind-protect
+        (progn
+          (liberime-download-test--make-zip
+           archive
+           '(("share/rime-data/default.yaml" . "stored payload"))
+           nil)
+          (liberime-download-test--patch-zip-central-field
+           archive 24 (unibyte-string 1 0 0 0))
+          (make-directory dest)
+          (should-error (liberime--extract-archive archive dest) :type 'error))
+      (delete-directory dir t))))
+
 (ert-deftest liberime-download-test-extract-zip-deflated ()
   "Deflated zip archives extract in pure Elisp without external tools."
   (skip-unless (fboundp 'zlib-decompress-region))
@@ -544,6 +615,81 @@ current default."
           (should (file-exists-p (expand-file-name "lua55.dll" pkgdir)))
           (should (file-exists-p (expand-file-name "rime-data/default.yaml" pkgdir)))
           (should (file-exists-p (expand-file-name "rime-data/opencc/t2s.json" pkgdir))))
+      (delete-directory dir t))))
+
+(ert-deftest liberime-download-test-install-rime-data-replaces-existing ()
+  "Replacing an existing rime-data keeps the new copy and removes the backup."
+  (let* ((dir (make-temp-file "liberime-dl-inst-replace" t))
+         (tmpdir (expand-file-name "tmp" dir))
+         (pkgdir (expand-file-name "pkg" dir)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "bin" tmpdir) t)
+          (make-directory (expand-file-name "share/rime-data" tmpdir) t)
+          (make-directory (expand-file-name "rime-data" pkgdir) t)
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region "core" nil
+                          (expand-file-name "bin/liberime-core.dll" tmpdir)
+                          nil 'silent)
+            (write-region "new" nil
+                          (expand-file-name "share/rime-data/new.yaml" tmpdir)
+                          nil 'silent)
+            (write-region "old" nil
+                          (expand-file-name "rime-data/old.yaml" pkgdir)
+                          nil 'silent))
+          (liberime--install-extracted tmpdir pkgdir)
+          (should (equal (liberime-download-test--read-bytes
+                          (expand-file-name "rime-data/new.yaml" pkgdir))
+                         "new"))
+          (should-not (file-exists-p
+                       (expand-file-name "rime-data/old.yaml" pkgdir)))
+          (should-not (cl-some (lambda (f) (string-match-p "rime-data\\." f))
+                               (directory-files pkgdir))))
+      (delete-directory dir t))))
+
+(ert-deftest liberime-download-test-install-rime-data-restores-on-rename-failure ()
+  "A failed rime-data rename restores the existing working copy."
+  (let* ((dir (make-temp-file "liberime-dl-inst-fail" t))
+         (tmpdir (expand-file-name "tmp" dir))
+         (pkgdir (expand-file-name "pkg" dir))
+         (rime-data (expand-file-name "rime-data" pkgdir))
+         (orig-rename (symbol-function 'rename-file)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "bin" tmpdir) t)
+          (make-directory (expand-file-name "share/rime-data/nested" tmpdir) t)
+          (make-directory (expand-file-name "nested" rime-data) t)
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region "core" nil
+                          (expand-file-name "bin/liberime-core.dll" tmpdir)
+                          nil 'silent)
+            (write-region "new" nil
+                          (expand-file-name "share/rime-data/new.yaml" tmpdir)
+                          nil 'silent)
+            (write-region "old" nil
+                          (expand-file-name "old.yaml" rime-data)
+                          nil 'silent)
+            (write-region "nested" nil
+                          (expand-file-name "nested/keep.yaml" rime-data)
+                          nil 'silent))
+          (cl-letf (((symbol-function 'rename-file)
+                     (lambda (newname oldname &optional ok-if-already-exists)
+                       (when (and (string-match-p "\\.tmp\\." newname)
+                                  (equal (expand-file-name oldname) rime-data))
+                         (error "Simulated rename failure"))
+                       (funcall orig-rename newname oldname
+                                ok-if-already-exists))))
+            (should-error (liberime--install-extracted tmpdir pkgdir)
+                          :type 'error))
+          (should (equal (liberime-download-test--read-bytes
+                          (expand-file-name "old.yaml" rime-data))
+                         "old"))
+          (should (equal (liberime-download-test--read-bytes
+                          (expand-file-name "nested/keep.yaml" rime-data))
+                         "nested"))
+          (should-not (file-exists-p (expand-file-name "new.yaml" rime-data)))
+          (should-not (cl-some (lambda (f) (string-match-p "rime-data\\." f))
+                               (directory-files pkgdir))))
       (delete-directory dir t))))
 
 (ert-deftest liberime-download-test-shared-data-dir-prefers-package ()

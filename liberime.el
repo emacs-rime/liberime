@@ -304,6 +304,37 @@ directory stripped; other members are skipped.  Pure Elisp."
   (+ (liberime--zip-u16 base offset)
      (* 65536 (liberime--zip-u16 base (+ offset 2)))))
 
+(defconst liberime--crc32-table
+  (let ((table (make-vector 256 0)))
+    (dotimes (i 256)
+      (let ((c i))
+        (dotimes (_ 8)
+          (setq c (if (= (logand c 1) 1)
+                      (logxor #xEDB88320 (ash c -1))
+                    (ash c -1))))
+        (aset table i c)))
+    table)
+  "CRC-32 lookup table for the reflected IEEE 802.3 polynomial.")
+
+(defun liberime--crc32-region (start end)
+  "Compute the IEEE 802.3 CRC-32 of unibyte buffer text between START and END."
+  (let ((crc #xFFFFFFFF)
+        (table liberime--crc32-table))
+    (save-excursion
+      (goto-char start)
+      (while (< (point) end)
+        (setq crc (logxor (aref table (logand (logxor crc (char-after)) #xFF))
+                          (ash crc -8)))
+        (forward-char 1)))
+    (logxor crc #xFFFFFFFF)))
+
+(defun liberime--zip-le32-bytes (bytes)
+  "Decode the 4-byte little-endian string BYTES as an integer."
+  (+ (aref bytes 0)
+     (ash (aref bytes 1) 8)
+     (ash (aref bytes 2) 16)
+     (ash (aref bytes 3) 24)))
+
 (defun liberime--zip-member-data (dir name method lho csize crc-bytes usize-bytes)
   "Write the zip member NAME to DIR, from local header LHO with CSIZE bytes.
 METHOD is the zip compression method (0 = stored, 8 = deflated).
@@ -326,6 +357,14 @@ builtin `zlib-decompress-region', so no external tools are required."
     (make-directory (file-name-directory file) t)
     (cond
      ((= method 0)
+      (let ((usize (liberime--zip-le32-bytes usize-bytes))
+            (expected-crc (liberime--zip-le32-bytes crc-bytes)))
+        (unless (= csize usize)
+          (error "Liberime: zip member %s size mismatch (%d != %d)"
+                 name csize usize))
+        (let ((actual-crc (liberime--crc32-region (1+ data-start) (1+ data-end))))
+          (unless (= actual-crc expected-crc)
+            (error "Liberime: zip member %s CRC mismatch" name))))
       (let ((coding-system-for-write 'no-conversion))
         (write-region (1+ data-start) (1+ data-end) file nil 'silent)))
      ((= method 8)
@@ -455,17 +494,36 @@ from the new archive (for example ucrt -> clang) stay in PACKAGE-DIR."
         (when (file-directory-p rime-data)
           (let* ((dest (expand-file-name "rime-data" package-dir))
                  (tmp-dest (make-temp-name (concat dest ".tmp.")))
+                 (backup nil)
                  (done nil))
             (unwind-protect
                 (progn
                   (copy-directory rime-data tmp-dest)
                   (when (file-directory-p dest)
-                    (delete-directory dest t))
-                  (rename-file tmp-dest dest)
-                  (setq done t))
+                    (let ((bak (make-temp-name (concat dest ".bak."))))
+                      (rename-file dest bak)
+                      (setq backup bak)))
+                  (condition-case err
+                      (progn
+                        (rename-file tmp-dest dest)
+                        (setq done t))
+                    (error
+                     (when (and backup
+                                (file-directory-p backup)
+                                (not (file-exists-p dest)))
+                       (rename-file backup dest)
+                       (setq backup nil))
+                     (signal (car err) (cdr err))))
+                  (when (and backup (file-directory-p backup))
+                    (delete-directory backup t)
+                    (setq backup nil)))
               (unless done
                 (when (file-directory-p tmp-dest)
-                  (ignore-errors (delete-directory tmp-dest t)))))))))))
+                  (ignore-errors (delete-directory tmp-dest t))))
+              (when (and backup
+                         (file-directory-p backup)
+                         (not (file-exists-p dest)))
+                (ignore-errors (rename-file backup dest))))))))))
 
 (defun liberime--download-and-install-module (package-dir tag)
   "Download the pre-built module at TAG and install it into PACKAGE-DIR.
