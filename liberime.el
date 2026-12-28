@@ -79,6 +79,13 @@ triggers `liberime-build' immediately."
                  (const :tag "Build from source" build)
                  (const :tag "Do nothing (show help buffer)" nil)))
 
+(defcustom liberime-download-timeout 300
+  "Seconds to wait for a module download before giving up.
+Passed to `url-retrieve-synchronously' by `liberime--download-file'.
+Raise it on slow or proxied links."
+  :group 'liberime
+  :type 'integer)
+
 (defconst liberime--releases-url
   "https://github.com/emacs-rime/liberime/releases"
   "Base URL of the liberime GitHub releases.")
@@ -180,7 +187,8 @@ the platform has no pre-built archive."
   "Download URL to DEST, returning t on success or signaling an error.
 Writes to a sibling temp file and renames it into place once the
 download completes, so a partial download never replaces an existing
-file."
+file.  The wait for a response is bounded by
+`liberime-download-timeout'."
   (require 'url-vars)
   (let* ((url-request-method "GET")
          (url-show-status nil)
@@ -188,7 +196,7 @@ file."
          (done nil)
          (reason nil))
     (unwind-protect
-        (let ((buf (url-retrieve-synchronously url t t 120)))
+        (let ((buf (url-retrieve-synchronously url t t liberime-download-timeout)))
           (if (not buf)
               (setq reason "no response")
             (unwind-protect

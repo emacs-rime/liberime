@@ -50,7 +50,8 @@ liberime 的包目录中，~liberime-load~ 通过 ~load-path~ 即可找到，无
 ~liberime-module-file~。下载的 release 版本默认为已安装 liberime 包的版本
 （取自 ~Version:~ 头），保证二进制与 elisp 匹配；带前缀参数调用
 （~C-u M-x liberime-download-module~）可手动选择其他 release tag。
-注意：重新安装或升级 liberime 包后可能需要重新运行此命令。
+注意：重新安装或升级 liberime 包后可能需要重新运行此命令。若网络较慢，可通过
+~liberime-download-timeout~（默认 300 秒）调整单次下载的超时时间。
 
 Windows 平台固定使用附带依赖 DLL 和 ~rime-data~ 的压缩包（x86_64 使用
 ~windows-ucrt-x86_64~，ARM64 使用 ~windows-clang-arm64~），无需额外安装

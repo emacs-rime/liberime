@@ -243,6 +243,47 @@ ZIP_DEFLATED (method 8); otherwise ZIP_STORED (method 0)."
           (should-not (file-exists-p dest)))
       (delete-directory dir t))))
 
+(ert-deftest liberime-download-test-download-timeout-default ()
+  "`liberime-download-timeout' defaults to 300 seconds."
+  (should (boundp 'liberime-download-timeout))
+  (should (integerp liberime-download-timeout))
+  (should (equal 300 liberime-download-timeout))
+  (should (eq 'integer (get 'liberime-download-timeout 'custom-type))))
+
+(defun liberime-download-test--http-200-buffer (payload)
+  "Return a live buffer holding an HTTP 200 response with PAYLOAD."
+  (let ((buf (generate-new-buffer " *test-http-200*")))
+    (with-current-buffer buf
+      (set-buffer-multibyte nil)
+      (insert "HTTP/1.1 200 OK\r\n\r\n" payload))
+    buf))
+
+(defun liberime-download-test--download-timeout (&optional timeout)
+  "Download to a temp file; return the timeout given to url-retrieve.
+TIMEOUT is let-bound to `liberime-download-timeout'; nil keeps the
+current default."
+  (let* ((dir (make-temp-file "liberime-dl-timeout" t))
+         (dest (expand-file-name "out.bin" dir))
+         (seen 'unset))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'url-retrieve-synchronously)
+                     (lambda (_url &optional _silent _inhibit-cookies url-timeout)
+                       (setq seen url-timeout)
+                       (liberime-download-test--http-200-buffer "payload"))))
+            (let ((liberime-download-timeout (or timeout liberime-download-timeout)))
+              (liberime--download-file "https://example.invalid/timeout" dest)))
+          seen)
+      (delete-directory dir t))))
+
+(ert-deftest liberime-download-test-download-file-default-timeout ()
+  "`liberime--download-file' passes the default `liberime-download-timeout'."
+  (should (equal 300 (liberime-download-test--download-timeout nil))))
+
+(ert-deftest liberime-download-test-download-file-custom-timeout ()
+  "`liberime--download-file' passes a let-bound `liberime-download-timeout'."
+  (should (equal 42 (liberime-download-test--download-timeout 42))))
+
 (ert-deftest liberime-download-test-extract-tar-gz-strip-root ()
   "Extraction strips the single top-level release directory."
   (let* ((dir (make-temp-file "liberime-dl-strip" t))
